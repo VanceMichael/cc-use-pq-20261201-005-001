@@ -1,7 +1,8 @@
-import type {Asset, CaseRecord, Change, CommandContext, EventMeta, JsonObject, Slot} from './contracts.js';
+import type {Asset, Audit, CaseRecord, Change, CommandContext, EventMeta, JsonObject, Slot} from './contracts.js';
 import {assertFuture, assertRole, assertVersion, choice, fail, instant, integer, key, present, text} from './contracts.js';
 import {assetAt, caseAt, slotAt} from './state.js';
 import type {Pending, View} from './state.js';
+import {closeTransfersForCase, lapseTransferForAsset, lapseTransferForSlot} from './transfer.js';
 
 function current<T extends {version: number}>(item: T, row: JsonObject, field: string): T {
   assertVersion(item, integer(row, field, 1, Number.MAX_SAFE_INTEGER));
@@ -49,12 +50,18 @@ export function expire(view: View, cx: CommandContext, row: JsonObject): Pending
   const revised: CaseRecord = {
     ...item, version: item.version + 1, status: 'assessed', hold: undefined,
   };
-  return result(cx, 'appointment-expired', revised, {
+  const pending = result(cx, 'appointment-expired', revised, {
     caseId: item.id, assetId: hold.assetId, slotId: hold.slotId, reason: 'arrival-window-elapsed',
   }, [
     ...releaseRecords(view, item, cx),
     {kind: 'case', value: revised},
   ]);
+  const transferEffects = closeTransfersForCase(view, cx, item.id, 'reservation-expired');
+  return {
+    ...pending,
+    changes: [...pending.changes, ...transferEffects.changes],
+    audits: [...pending.audits, ...transferEffects.audits],
+  };
 }
 
 export function correctCase(view: View, cx: CommandContext, row: JsonObject): Pending {
@@ -87,10 +94,19 @@ export function correctCase(view: View, cx: CommandContext, row: JsonObject): Pe
   if (release) {
     changes.push(...releaseRecords(view, item, cx));
   }
-  return result(cx, release ? 'intake-corrected-allocation-released' : 'intake-corrected', revised, {
+  const pending = result(cx, release ? 'intake-corrected-allocation-released' : 'intake-corrected', revised, {
     caseId: item.id, assetId: release ? old?.assetId : undefined,
     slotId: release ? old?.slotId : undefined, reason,
   }, changes);
+  if (!release) {
+    return pending;
+  }
+  const transferEffects = closeTransfersForCase(view, cx, item.id, 'intake-corrected');
+  return {
+    ...pending,
+    changes: [...pending.changes, ...transferEffects.changes],
+    audits: [...pending.audits, ...transferEffects.audits],
+  };
 }
 
 export function withdrawAsset(view: View, cx: CommandContext, row: JsonObject): Pending {
@@ -106,13 +122,17 @@ export function withdrawAsset(view: View, cx: CommandContext, row: JsonObject): 
     requestedBy: cx.actor.id,
   };
   const attached = item.caseId ? caseAt(view, item.caseId, cx.actor) : undefined;
-  let status: Asset['status'] = 'maintenance';
-  let caseId: string | undefined;
+  const keepCaseLink = Boolean(attached &&
+    (attached.status === 'on-loan' || attached.status === 'returning'));
+  const status: Asset['status'] = keepCaseLink ? item.status : 'maintenance';
+  const revised: Asset = {
+    ...item, version: item.version + 1, status, withdrawal,
+    caseId: keepCaseLink ? attached?.id : undefined,
+    transferId: undefined, availableSince: undefined,
+  };
   const changes: Change[] = [];
-  if (attached && (attached.status === 'on-loan' || attached.status === 'returning')) {
-    status = item.status;
-    caseId = attached.id;
-  } else if (attached) {
+  const extraAudits: Audit[] = [];
+  if (attached && status === 'maintenance') {
     const hold = present(attached.hold, 'Allocation');
     const slot = slotAt(view, hold.slotId, cx.actor);
     changes.push({kind: 'case', value: {
@@ -123,13 +143,28 @@ export function withdrawAsset(view: View, cx: CommandContext, row: JsonObject): 
       changes.push({kind: 'slot', value: appointmentAfterRelease(slot, cx.now)});
     }
   }
-  const revised: Asset = {
-    ...item, version: item.version + 1, status, withdrawal, caseId, availableSince: undefined,
-  };
-  changes.push({kind: 'asset', value: revised});
-  return result(cx, 'asset-withdrawn', revised, {
-    caseId: attached?.id, assetId: item.id, slotId: attached?.hold?.slotId, reason: withdrawal.code,
+  if (item.transferId && !attached) {
+    const lapsed = lapseTransferForAsset(
+      view, cx, item, 'asset-withdrawn:' + withdrawal.code, {kind: 'asset', value: revised},
+    );
+    changes.push(...lapsed.changes);
+    extraAudits.push(...lapsed.audits);
+  } else {
+    changes.push({kind: 'asset', value: revised});
+  }
+  const pending = result(cx, 'asset-withdrawn', revised, {
+    caseId: attached?.id, assetId: item.id, slotId: attached?.hold?.slotId,
+    transferId: item.transferId, reason: withdrawal.code,
   }, changes);
+  if (attached) {
+    const transferEffects = closeTransfersForCase(view, cx, attached.id, 'asset-withdrawn');
+    return {
+      ...pending,
+      changes: [...pending.changes, ...transferEffects.changes],
+      audits: [...pending.audits, ...extraAudits, ...transferEffects.audits],
+    };
+  }
+  return {...pending, audits: [...pending.audits, ...extraAudits]};
 }
 
 export function clearWithdrawal(view: View, cx: CommandContext, row: JsonObject): Pending {
@@ -181,9 +216,11 @@ export function redirect(view: View, cx: CommandContext, row: JsonObject): Pendi
   const pending = result(cx, 'case-redirected', revised, {
     caseId: item.id, assetId: item.hold?.assetId, slotId: item.hold?.slotId, reason,
   }, changes);
+  const transferEffects = closeTransfersForCase(view, cx, item.id, 'case-redirected');
   return {
     ...pending,
-    audits: [...pending.audits, {
+    changes: [...pending.changes, ...transferEffects.changes],
+    audits: [...pending.audits, ...transferEffects.audits, {
       action: 'redirected-case-received', actor: cx.actor.id,
       station: newStation, at: cx.now, metadata: {caseId: item.id, reason},
     }],
@@ -204,10 +241,16 @@ export function cancelFitting(view: View, cx: CommandContext, row: JsonObject): 
   const revised: CaseRecord = {
     ...item, version: item.version + 1, status: 'assessed', hold: undefined, fitting: undefined,
   };
-  return result(cx, 'fitting-cancelled', revised, {caseId: item.id, assetId: asset.id, reason}, [
+  const pending = result(cx, 'fitting-cancelled', revised, {caseId: item.id, assetId: asset.id, reason}, [
     {kind: 'case', value: revised},
     {kind: 'asset', value: {
       ...asset, version: asset.version + 1, status: 'inspection', availableSince: undefined, caseId: undefined,
     }},
   ]);
+  const transferEffects = closeTransfersForCase(view, cx, item.id, 'fitting-cancelled');
+  return {
+    ...pending,
+    changes: [...pending.changes, ...transferEffects.changes],
+    audits: [...pending.audits, ...transferEffects.audits],
+  };
 }

@@ -123,6 +123,116 @@ test('two competing HTTP calls never reserve the same pair of resources', async 
   assert.equal(current.slots.get('next')?.caseId, winner?.id);
 });
 
+test('transfer endpoints are station scoped and run the booking handover over HTTP', async t => {
+  const folder = await mkdtemp(join(tmpdir(), 'desk-transfer-http-'));
+  const store = new JournalStore(join(folder, 'desk.json'));
+  const people = [
+    {id: 'east-intake', station: 'east', role: 'intake', token: randomBytes(24).toString('hex')},
+    {id: 'east-assessor', station: 'east', role: 'assessor', token: randomBytes(24).toString('hex')},
+    {id: 'east-stock', station: 'east', role: 'stock', token: randomBytes(24).toString('hex')},
+    {id: 'east-super', station: 'east', role: 'supervisor', token: randomBytes(24).toString('hex')},
+    {id: 'west-intake', station: 'west', role: 'intake', token: randomBytes(24).toString('hex')},
+    {id: 'west-assessor', station: 'west', role: 'assessor', token: randomBytes(24).toString('hex')},
+    {id: 'west-stock', station: 'west', role: 'stock', token: randomBytes(24).toString('hex')},
+  ];
+  const server = stationServer(store, new StaffAccounts(people), () => now);
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(async () => {
+    server.close();
+    server.closeIdleConnections();
+    await once(server, 'close');
+    store.close();
+    await rm(folder, {recursive: true, force: true});
+  });
+  const base = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+  let counter = 0;
+  const call = (id: string) => ({
+    Authorization: 'Bearer ' + (people.find(row => row.id === id)?.token),
+  });
+  async function command(who: string, name: string, input: Record<string, unknown>) {
+    const response = await fetch(base + '/commands/' + name, {
+      method: 'POST',
+      headers: {...call(who), 'Content-Type': 'application/json'},
+      body: JSON.stringify({requestId: 'http-tx-' + ++counter, ...input}),
+    });
+    return {status: response.status, body: await response.json() as Record<string, unknown>};
+  }
+  async function get(who: string, path: string) {
+    const response = await fetch(base + path, {headers: call(who)});
+    return {status: response.status, body: await response.json() as Record<string, unknown>};
+  }
+  await command('east-intake', 'openCase', {
+    id: 'booked',
+    applicant: {reference: 'family-1', contactChannel: 'private', district: 'river'},
+    requestedKind: 'walker', targetAt, priority: 'urgent',
+  });
+  await command('east-assessor', 'assess', {
+    caseId: 'booked', caseVersion: 1, profile, evidence: 'Measured',
+  });
+  await command('east-stock', 'registerAsset', {
+    id: 'east-walker', serial: 'east-sn', kind: 'walker', widthMm: 500,
+    loadKg: 100, features: [],
+  });
+  await command('east-stock', 'inspect', {
+    assetId: 'east-walker', assetVersion: 1, passed: true, note: 'ok',
+  });
+  await command('east-assessor', 'addSlot', {
+    id: 'east-appt', specialist: 'east-assessor', kinds: ['walker'], startsAt, endsAt,
+  });
+  await command('east-intake', 'reserve', {
+    caseId: 'booked', caseVersion: 2, assetId: 'east-walker', assetVersion: 2,
+    slotId: 'east-appt', slotVersion: 1,
+  });
+  const requested = await command('east-super', 'requestTransfer', {
+    id: 'move-1', caseId: 'booked', caseVersion: 3, destinationStation: 'west',
+    expiresAt: '2026-10-05T09:10:00.000Z', reason: 'No transport',
+  });
+  assert.equal(requested.status, 200);
+  assert.equal((await get('east-stock', '/transfers/move-1')).status, 403);
+  assert.equal((await get('west-intake', '/transfers/move-1')).status, 200);
+  const hidden = await get('west-intake', '/transfers/move-1');
+  const applicant = hidden.body.applicant as Record<string, unknown>;
+  assert.equal(applicant.reference, 'family-1');
+  assert.ok(!Object.hasOwn(applicant, 'contactChannel'));
+  await command('west-stock', 'registerAsset', {
+    id: 'west-walker', serial: 'west-sn', kind: 'walker', widthMm: 500,
+    loadKg: 100, features: [],
+  });
+  await command('west-stock', 'inspect', {
+    assetId: 'west-walker', assetVersion: 1, passed: true, note: 'ok',
+  });
+  await command('west-assessor', 'addSlot', {
+    id: 'west-appt', specialist: 'west-assessor', kinds: ['walker'],
+    startsAt: '2026-10-05T10:00:00.000Z', endsAt: '2026-10-05T10:30:00.000Z',
+  });
+  const plans = await get('west-intake', '/transfers/move-1/plans');
+  assert.equal(plans.status, 200);
+  assert.deepEqual(
+    ((plans.body.candidates as unknown[])[0] as Record<string, unknown>).assetId,
+    'west-walker',
+  );
+  const proposed = await command('west-intake', 'proposeTransfer', {
+    transferId: 'move-1', transferVersion: 1, assetId: 'west-walker', assetVersion: 2,
+    slotId: 'west-appt', slotVersion: 1, note: 'West morning arrangement',
+  });
+  assert.equal(proposed.status, 200);
+  assert.equal((await get('west-intake', '/transfers')).status, 200);
+  const accepted = await command('east-intake', 'acceptTransfer', {
+    transferId: 'move-1', transferVersion: 2, caseId: 'booked', caseVersion: 3,
+    proposalRevision: 1, reason: 'Family accepts',
+  });
+  assert.equal(accepted.status, 200);
+  assert.equal((accepted.body as {status: string}).status, 'accepted');
+  assert.equal((await get('east-intake', '/cases/booked')).status, 404);
+  const moved = await get('west-intake', '/cases/booked');
+  assert.equal(moved.status, 200);
+  assert.equal((moved.body as {status: string}).status, 'reserved');
+  const originHistory = await get('east-super', '/transfers/move-1/history');
+  const actions = (originHistory.body.items as {action: string}[]).map(row => row.action);
+  assert.ok(actions.includes('transfer-accepted-origin'));
+});
+
 test('malformed and oversized request bodies leave the journal untouched', async t => {
   const d = await api(t);
   const before = d.view().sequence;

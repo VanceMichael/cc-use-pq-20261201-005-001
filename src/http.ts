@@ -9,6 +9,7 @@ import type {JournalStore} from './state.js';
 import {allocationWorklist, assetHistory, exceptionDesk, stationActivity} from './reporting.js';
 import {inventoryCapacity, previewSchedule} from './schedule.js';
 import {custodyDesk, receiptLookup} from './custody.js';
+import {transferDetail, transferHistory, transferPlans, transferTasks} from './transfer.js';
 
 interface StaffEntry {
   readonly hash: Buffer;
@@ -179,6 +180,24 @@ function getRoute(store: JournalStore, actor: Actor, url: URL, now: string): unk
   if (asset?.[1]) {
     const id = key({id: asset[1]}, 'id');
     return {sequence: view.sequence, assetId: id, items: assetHistory(view, actor, id)};
+  }
+  if (url.pathname === '/transfers') {
+    return {station: actor.station, sequence: view.sequence, items: transferTasks(view, actor, now)};
+  }
+  const transferPath = /^\/transfers\/([^/]+)(?:\/(plans|history))?$/.exec(url.pathname);
+  if (transferPath?.[1]) {
+    const transferId = key({id: transferPath[1]}, 'id');
+    if (transferPath[2] === 'plans') {
+      const limit = singleParameter(url, 'limit') ?? '12';
+      if (!/^[1-9]\d{0,2}$/.test(limit)) {
+        return fail('invalid_limit', 'Plan limit must be between 1 and 100', 400);
+      }
+      return transferPlans(view, actor, transferId, now, Number(limit));
+    }
+    if (transferPath[2] === 'history') {
+      return {transferId, sequence: view.sequence, items: transferHistory(view, actor, transferId)};
+    }
+    return transferDetail(view, actor, transferId, now);
   }
   const target = /^\/cases\/([^/]+)(?:\/(plans|history))?$/.exec(url.pathname);
   if (!target?.[1]) {

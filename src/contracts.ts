@@ -19,6 +19,17 @@ export type AssetStatus =
   | 'maintenance'
   | 'retired';
 export type SlotStatus = 'available' | 'held' | 'used' | 'cancelled';
+export const transferStatuses = ['requested', 'proposed', 'accepted', 'declined', 'expired', 'withdrawn'] as const;
+export type TransferStatus = typeof transferStatuses[number];
+export type TransferStep =
+  | 'requested'
+  | 'proposed'
+  | 'lapsed'
+  | 'proposal-withdrawn'
+  | 'accepted'
+  | 'declined'
+  | 'expired'
+  | 'withdrawn';
 
 export interface Actor {
   readonly id: string;
@@ -102,6 +113,54 @@ export interface CaseRecord {
   readonly closeReason?: string;
 }
 
+export interface TransferProposal {
+  readonly revision: number;
+  readonly assetId: string;
+  readonly assetVersion: number;
+  readonly slotId: string;
+  readonly slotVersion: number;
+  readonly assessmentRevision: number;
+  readonly caseVersion: number;
+  readonly offeredAt: string;
+  readonly expiresAt: string;
+}
+
+export interface TransferEvent {
+  readonly step: TransferStep;
+  readonly at: string;
+  readonly actor: string;
+  readonly station: string;
+  readonly note?: string;
+  readonly assetId?: string;
+  readonly slotId?: string;
+}
+
+export interface TransferRecord {
+  readonly id: string;
+  readonly caseId: string;
+  readonly caseVersion: number;
+  readonly originStation: string;
+  readonly destinationStation: string;
+  readonly status: TransferStatus;
+  readonly version: number;
+  readonly applicantReference: string;
+  readonly applicantDistrict: string;
+  readonly requestedKind: EquipmentKind;
+  readonly targetAt: string;
+  readonly priority: CaseRecord['priority'];
+  readonly assessment: Assessment;
+  readonly originalAssetId: string;
+  readonly originalSlotId: string;
+  readonly originalSlotStartsAt: string;
+  readonly originalSlotEndsAt: string;
+  readonly requestedAt: string;
+  readonly expiresAt: string;
+  readonly proposalSequence: number;
+  readonly proposal?: TransferProposal;
+  readonly events: readonly TransferEvent[];
+  readonly closedAt?: string;
+}
+
 export interface Asset {
   readonly id: string;
   readonly station: string;
@@ -113,6 +172,7 @@ export interface Asset {
   readonly version: number;
   readonly status: AssetStatus;
   readonly caseId?: string;
+  readonly transferId?: string;
   readonly inspectedAt?: string;
   readonly inspectionNote?: string;
   readonly availableSince?: string;
@@ -129,12 +189,14 @@ export interface Slot {
   readonly version: number;
   readonly status: SlotStatus;
   readonly caseId?: string;
+  readonly transferId?: string;
 }
 
 export interface EventMeta {
   readonly caseId?: string;
   readonly assetId?: string;
   readonly slotId?: string;
+  readonly transferId?: string;
   readonly reason?: string;
 }
 
@@ -149,7 +211,8 @@ export interface Audit {
 export type Change =
   | {readonly kind: 'case'; readonly value: CaseRecord}
   | {readonly kind: 'asset'; readonly value: Asset}
-  | {readonly kind: 'slot'; readonly value: Slot};
+  | {readonly kind: 'slot'; readonly value: Slot}
+  | {readonly kind: 'transfer'; readonly value: TransferRecord};
 
 export interface ChangeSet {
   readonly changes: readonly Change[];

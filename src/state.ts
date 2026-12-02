@@ -1,7 +1,7 @@
 import {createHash, randomUUID} from 'node:crypto';
 import {closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync} from 'node:fs';
 import {dirname} from 'node:path';
-import type {Actor, Asset, Audit, CaseRecord, ChangeSet, Result, Slot} from './contracts.js';
+import type {Actor, Asset, Audit, CaseRecord, ChangeSet, Result, Slot, TransferRecord} from './contracts.js';
 import {DeskError, fail, present} from './contracts.js';
 
 export interface View {
@@ -9,6 +9,7 @@ export interface View {
   readonly cases: ReadonlyMap<string, CaseRecord>;
   readonly assets: ReadonlyMap<string, Asset>;
   readonly slots: ReadonlyMap<string, Slot>;
+  readonly transfers: ReadonlyMap<string, TransferRecord>;
   readonly audits: readonly TraceEntry[];
 }
 
@@ -66,7 +67,10 @@ function receiptKey(actor: Actor, key: string): string {
 }
 
 function empty(): View {
-  return {sequence: 0, cases: new Map(), assets: new Map(), slots: new Map(), audits: []};
+  return {
+    sequence: 0, cases: new Map(), assets: new Map(), slots: new Map(),
+    transfers: new Map(), audits: [],
+  };
 }
 
 function advanced<T extends {id: string; version: number}>(
@@ -113,19 +117,73 @@ function validateLinks(view: View): void {
       throw new Error('Appointment and case disagree: ' + item.id);
     }
   }
+  for (const transfer of view.transfers.values()) {
+    const item = view.cases.get(transfer.caseId);
+    if (!item) {
+      throw new Error('Transfer lost its originating case: ' + transfer.id);
+    }
+    const expectedStation = transfer.status === 'accepted'
+      ? transfer.destinationStation
+      : transfer.originStation;
+    if (item.station !== expectedStation) {
+      throw new Error('Transfer case is at the wrong station: ' + transfer.id);
+    }
+    const proposal = transfer.proposal;
+    if (transfer.status === 'proposed') {
+      if (!proposal) {
+        throw new Error('Proposed transfer lost its arrangement: ' + transfer.id);
+      }
+      const transferAsset = present(view.assets.get(proposal.assetId), 'Transfer asset');
+      const transferSlot = present(view.slots.get(proposal.slotId), 'Transfer appointment');
+      if (transferAsset.station !== transfer.destinationStation ||
+          transferSlot.station !== transfer.destinationStation) {
+        throw new Error('Transfer arrangement crosses stations: ' + transfer.id);
+      }
+      if (transferAsset.status !== 'held' || transferAsset.transferId !== transfer.id || transferAsset.caseId) {
+        throw new Error('Transfer asset is not held for this transfer: ' + transfer.id);
+      }
+      if (transferSlot.status !== 'held' || transferSlot.transferId !== transfer.id || transferSlot.caseId) {
+        throw new Error('Transfer appointment is not held for this transfer: ' + transfer.id);
+      }
+      if (proposal.assessmentRevision !== transfer.assessment.revision) {
+        throw new Error('Transfer arrangement lost assessment revision: ' + transfer.id);
+      }
+    } else if (proposal) {
+      throw new Error('Closed transfer kept an arrangement: ' + transfer.id);
+    }
+  }
   for (const asset of view.assets.values()) {
     if (asset.caseId) {
       const item = view.cases.get(asset.caseId);
       if (item?.hold?.assetId !== asset.id || item.status === 'closed') {
         throw new Error('Asset points to an inactive case: ' + asset.id);
       }
+    } else if (asset.transferId) {
+      const transfer = present(view.transfers.get(asset.transferId), 'Transfer');
+      if (transfer.status !== 'proposed' || transfer.proposal?.assetId !== asset.id ||
+          transfer.destinationStation !== asset.station) {
+        throw new Error('Asset is held by an inactive transfer: ' + asset.id);
+      }
+      if (asset.status !== 'held') {
+        throw new Error('Transfer-held asset has the wrong status: ' + asset.id);
+      }
     } else if (asset.status === 'held' || asset.status === 'on-loan') {
       throw new Error('Allocated asset has no case: ' + asset.id);
     }
   }
   for (const slot of view.slots.values()) {
-    if (slot.status === 'held' && (!slot.caseId || view.cases.get(slot.caseId)?.hold?.slotId !== slot.id)) {
-      throw new Error('Reserved appointment has no active allocation: ' + slot.id);
+    if (slot.status === 'held' && slot.caseId) {
+      if (view.cases.get(slot.caseId)?.hold?.slotId !== slot.id) {
+        throw new Error('Reserved appointment has no active allocation: ' + slot.id);
+      }
+    } else if (slot.status === 'held' && slot.transferId) {
+      const transfer = present(view.transfers.get(slot.transferId), 'Transfer');
+      if (transfer.status !== 'proposed' || transfer.proposal?.slotId !== slot.id ||
+          transfer.destinationStation !== slot.station) {
+        throw new Error('Appointment is held by an inactive transfer: ' + slot.id);
+      }
+    } else if (slot.status === 'held') {
+      throw new Error('Held appointment has no allocation or transfer: ' + slot.id);
     }
     if ((slot.status === 'available' || slot.status === 'cancelled') && slot.caseId) {
       throw new Error('Free appointment carries an allocation: ' + slot.id);
@@ -140,6 +198,7 @@ function apply(view: View, entry: Commit): View {
   const cases = new Map(view.cases);
   const assets = new Map(view.assets);
   const slots = new Map(view.slots);
+  const transfers = new Map(view.transfers);
   for (const change of entry.changes) {
     switch (change.kind) {
       case 'case':
@@ -151,12 +210,15 @@ function apply(view: View, entry: Commit): View {
       case 'slot':
         advanced(slots, change.value);
         break;
+      case 'transfer':
+        advanced(transfers, change.value);
+        break;
       default:
         throw new Error('Unsupported journal record type');
     }
   }
   const audits = [...view.audits, ...entry.audits.map(audit => ({...audit, sequence: entry.sequence}))];
-  const next = {sequence: entry.sequence, cases, assets, slots, audits};
+  const next = {sequence: entry.sequence, cases, assets, slots, transfers, audits};
   validateLinks(next);
   return next;
 }
@@ -326,6 +388,14 @@ export function assetAt(view: View, id: string, actor: Actor): Asset {
 
 export function slotAt(view: View, id: string, actor: Actor): Slot {
   return scoped(view.slots.get(id), actor, 'Appointment');
+}
+
+export function transferAt(view: View, id: string, actor: Actor): TransferRecord {
+  const row = view.transfers.get(id);
+  if (!row || (row.originStation !== actor.station && row.destinationStation !== actor.station)) {
+    return fail('not_found', 'Transfer was not found at this station', 404);
+  }
+  return row;
 }
 
 function scoped<T extends {station: string}>(row: T | undefined, actor: Actor, label: string): T {

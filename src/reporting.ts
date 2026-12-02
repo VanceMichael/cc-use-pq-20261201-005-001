@@ -2,6 +2,7 @@ import type {Actor, Asset, Audit, CaseRecord, EquipmentKind, Slot} from './contr
 import {assertRole, equipmentKinds, fail} from './contracts.js';
 import {candidatePlans} from './planning.js';
 import type {TraceEntry, View} from './state.js';
+import {transferDeadlines} from './transfer.js';
 
 export interface Range {
   readonly from: string;
@@ -202,6 +203,8 @@ export function exceptionDesk(view: View, actor: Actor, at: string) {
     lateLoans: actor.role === 'supervisor' || actor.role === 'dispatch' ? lateLoans(cases, at) : [],
     unusedAppointments: actor.role === 'supervisor' || actor.role === 'intake'
       ? unusedSessions(slots, at) : [],
+    transferDeadlines: actor.role === 'supervisor' || actor.role === 'intake'
+      ? transferDeadlines(view, actor, at) : [],
     inspectionTasks: actor.role === 'supervisor' || actor.role === 'stock'
       ? assets.sort(compareId).flatMap(asset => {
           const task = inspectionTask(asset);

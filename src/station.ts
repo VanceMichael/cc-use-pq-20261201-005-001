@@ -8,6 +8,11 @@ import {assetAt, caseAt, JournalStore, slotAt} from './state.js';
 import type {Pending, View} from './state.js';
 import {correctCase, expire, withdrawAsset, clearWithdrawal, redirect, cancelFitting} from './exceptions.js';
 import {checkReceipt, custodyTime} from './custody.js';
+import {
+  acceptTransfer, declineTransfer, expireTransfer, proposeTransfer, requestTransfer,
+  withdrawTransfer, withdrawTransferProposal, closeTransfersForCase, lapseTransferForAsset,
+  lapseTransferForSlot,
+} from './transfer.js';
 
 export function audit(cx: CommandContext, action: string, metadata: EventMeta): Audit {
   return {action, actor: cx.actor.id, station: cx.actor.station, at: cx.now, metadata};
@@ -107,7 +112,13 @@ export function assess(view: View, cx: CommandContext, row: JsonObject): Pending
   const revised: CaseRecord = {
     ...item, version: item.version + 1, status: 'assessed', assessment, fitting: undefined,
   };
-  return done(cx, 'case-assessed', revised, {caseId: item.id}, {kind: 'case', value: revised});
+  const pending = done(cx, 'case-assessed', revised, {caseId: item.id}, {kind: 'case', value: revised});
+  const transferEffects = closeTransfersForCase(view, cx, item.id, 'assessment-revised');
+  return {
+    ...pending,
+    changes: [...pending.changes, ...transferEffects.changes],
+    audits: [...pending.audits, ...transferEffects.audits],
+  };
 }
 
 export function registerAsset(view: View, cx: CommandContext, row: JsonObject): Pending {
@@ -159,13 +170,22 @@ export function sendToInspection(view: View, cx: CommandContext, row: JsonObject
 export function retire(view: View, cx: CommandContext, row: JsonObject): Pending {
   assertRole(cx.actor, 'supervisor');
   const item = assetVersion(view, cx, row);
-  if (item.caseId || !['available', 'inspection', 'maintenance'].includes(item.status)) {
+  const transferHeld = Boolean(item.transferId) && item.status === 'held' && !item.caseId;
+  if ((item.caseId || !['available', 'inspection', 'maintenance'].includes(item.status)) && !transferHeld) {
     return fail('asset_state', 'Allocated or retired assets cannot be retired');
   }
-  const revised: Asset = {
-    ...item, version: item.version + 1, status: 'retired', availableSince: undefined,
-  };
   const reason = text(row, 'reason', 500);
+  const revised: Asset = {
+    ...item, version: item.version + 1, status: 'retired',
+    availableSince: undefined, transferId: undefined,
+  };
+  if (transferHeld) {
+    const lapsed = lapseTransferForAsset(view, cx, item, 'asset-retired',
+      {kind: 'asset', value: revised});
+    const pending = done(cx, 'asset-retired', revised,
+      {assetId: item.id, transferId: item.transferId, reason}, ...lapsed.changes);
+    return {...pending, audits: [...pending.audits, ...lapsed.audits]};
+  }
   return done(cx, 'asset-retired', revised, {assetId: item.id, reason}, {kind: 'asset', value: revised});
 }
 
@@ -207,10 +227,23 @@ export function cancelSlot(view: View, cx: CommandContext, row: JsonObject): Pen
   if (cx.actor.role === 'assessor' && cx.actor.id !== item.specialist) {
     return fail('forbidden', 'An assessor can cancel only their own appointment', 403);
   }
-  if (item.status !== 'available') {
+  if (item.caseId) {
     return fail('slot_state', 'Release any allocation before cancelling the appointment');
   }
   const reason = text(row, 'reason');
+  if (item.transferId && item.status === 'held') {
+    const revised: Slot = {
+      ...item, version: item.version + 1, status: 'cancelled', transferId: undefined,
+    };
+    const lapsed = lapseTransferForSlot(view, cx, item, 'appointment-cancelled',
+      {kind: 'slot', value: revised});
+    const pending = done(cx, 'appointment-cancelled', revised,
+      {slotId: item.id, transferId: item.transferId, reason}, ...lapsed.changes);
+    return {...pending, audits: [...pending.audits, ...lapsed.audits]};
+  }
+  if (item.status !== 'available') {
+    return fail('slot_state', 'Release any allocation before cancelling the appointment');
+  }
   const revised: Slot = {...item, version: item.version + 1, status: 'cancelled'};
   return done(cx, 'appointment-cancelled', revised, {slotId: item.id, reason}, {kind: 'slot', value: revised});
 }
@@ -280,11 +313,17 @@ export function release(view: View, cx: CommandContext, row: JsonObject): Pendin
   const reason = text(row, 'reason');
   const revised: CaseRecord = {...item, version: item.version + 1, status: 'assessed', hold: undefined};
   const expired = cx.now >= slot.startsAt;
-  return done(cx, 'allocation-released', revised, {caseId: item.id, assetId: asset.id, slotId: slot.id, reason},
+  const pending = done(cx, 'allocation-released', revised, {caseId: item.id, assetId: asset.id, slotId: slot.id, reason},
     {kind: 'case', value: revised},
     {kind: 'asset', value: {...asset, version: asset.version + 1, status: 'available', caseId: undefined}},
     {kind: 'slot', value: {...slot, version: slot.version + 1, status: expired ? 'cancelled' : 'available', caseId: undefined}},
   );
+  const transferEffects = closeTransfersForCase(view, cx, item.id, 'reservation-released');
+  return {
+    ...pending,
+    changes: [...pending.changes, ...transferEffects.changes],
+    audits: [...pending.audits, ...transferEffects.audits],
+  };
 }
 
 export function fit(view: View, cx: CommandContext, row: JsonObject): Pending {
@@ -311,7 +350,14 @@ export function fit(view: View, cx: CommandContext, row: JsonObject): Pending {
   if (!satisfactory) {
     changes.push({kind: 'asset', value: {...asset, version: asset.version + 1, caseId: undefined, status: 'inspection'}});
   }
-  return done(cx, 'fitting-registered', revised, {caseId: item.id, assetId: asset.id, slotId: slot.id}, ...changes);
+  const pending = done(cx, 'fitting-registered', revised, {caseId: item.id, assetId: asset.id, slotId: slot.id}, ...changes);
+  const transferEffects = closeTransfersForCase(view, cx, item.id,
+    satisfactory ? 'fitting-completed' : 'fitting-failed');
+  return {
+    ...pending,
+    changes: [...pending.changes, ...transferEffects.changes],
+    audits: [...pending.audits, ...transferEffects.audits],
+  };
 }
 
 export function handover(view: View, cx: CommandContext, row: JsonObject): Pending {
@@ -391,13 +437,21 @@ export function cancelCase(view: View, cx: CommandContext, row: JsonObject): Pen
   const revised: CaseRecord = {
     ...item, version: item.version + 1, status: 'cancelled', closedAt: cx.now, closeReason: reason,
   };
-  return done(cx, 'case-cancelled', revised, {caseId: item.id, reason}, {kind: 'case', value: revised});
+  const pending = done(cx, 'case-cancelled', revised, {caseId: item.id, reason}, {kind: 'case', value: revised});
+  const transferEffects = closeTransfersForCase(view, cx, item.id, 'case-cancelled');
+  return {
+    ...pending,
+    changes: [...pending.changes, ...transferEffects.changes],
+    audits: [...pending.audits, ...transferEffects.audits],
+  };
 }
 
 export const commands = {
   openCase, assess, registerAsset, inspect, sendToInspection, retire, addSlot, cancelSlot,
   reserve, release, fit, handover, acceptReturn, clearReturn, cancelCase,
   correctCase, expire, withdrawAsset, clearWithdrawal, redirect, cancelFitting,
+  requestTransfer, proposeTransfer, withdrawTransferProposal, acceptTransfer,
+  declineTransfer, expireTransfer, withdrawTransfer,
 };
 
 export type Command = keyof typeof commands;

@@ -3,6 +3,7 @@ import {assertRole, fail} from './contracts.js';
 import {mismatch} from './station.js';
 import type {View} from './state.js';
 import {caseAt} from './state.js';
+import {transferTasks} from './transfer.js';
 
 const natural = new Intl.Collator('en', {numeric: true});
 
@@ -182,9 +183,9 @@ const byRole: Readonly<Record<Actor['role'], readonly CaseRecord['status'][]>> =
   supervisor: ['open', 'assessed', 'reserved', 'fitting', 'on-loan', 'returning'],
 };
 
-export function workQueue(view: View, actor: Actor, at: string): WorkCard[] {
+export function workQueue(view: View, actor: Actor, at: string) {
   const statuses = byRole[actor.role];
-  return [...view.cases.values()]
+  const items = [...view.cases.values()]
     .filter(item => item.station === actor.station && statuses.includes(item.status))
     .map(item => workCard(item, at))
     .sort((left, right) =>
@@ -193,6 +194,7 @@ export function workQueue(view: View, actor: Actor, at: string): WorkCard[] {
       left.deadline.localeCompare(right.deadline) ||
       left.openedAt.localeCompare(right.openedAt) ||
       natural.compare(left.id, right.id));
+  return {items, transfers: transferTasks(view, actor, at)};
 }
 
 export function caseDetail(view: View, actor: Actor, id: string, at: string) {
@@ -222,7 +224,7 @@ export function stationInventory(view: View, actor: Actor) {
       version: item.version, widthMm: item.widthMm, loadKg: item.loadKg,
       features: item.features, inspectedAt: item.inspectedAt,
       availableSince: item.availableSince, caseId: item.caseId,
-      withdrawal: item.withdrawal,
+      transferId: item.transferId, withdrawal: item.withdrawal,
     }));
 }
 
@@ -236,7 +238,8 @@ export function stationCalendar(view: View, actor: Actor, from: string, until: s
     .sort(compareSlots)
     .map(item => ({
       id: item.id, startsAt: item.startsAt, endsAt: item.endsAt, specialist: item.specialist,
-      kinds: item.kinds, status: item.status, caseId: item.caseId, version: item.version,
+      kinds: item.kinds, status: item.status, caseId: item.caseId,
+      transferId: item.transferId, version: item.version,
     }));
 }
 

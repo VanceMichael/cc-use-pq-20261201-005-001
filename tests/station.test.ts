@@ -370,7 +370,8 @@ test('planning does not mutate state and shows resource collisions between candi
   const limit = previewSchedule(f.view(), actor('supervisor'), early, 1);
   assert.equal(limit.additionalWaiting, 1);
   const work = workQueue(f.view(), actor('intake'), early);
-  assert.equal(work.find(card => card.id === 'needs-assessment')?.nextAction, 'assess');
+  assert.equal(work.items.find(card => card.id === 'needs-assessment')?.nextAction, 'assess');
+  assert.deepEqual(work.transfers, []);
   const exportText = allocationWorklist(f.view(), actor('intake'), early);
   assert.match(exportText, /"urgent","walker","urgent"/);
   assert.ok(!exportText.includes('needs-assessment'));
